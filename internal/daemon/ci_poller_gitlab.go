@@ -631,7 +631,7 @@ func (p *CIPoller) postMRNote(glRepo string, mrIID int, body string) error {
 	if err != nil {
 		return err
 	}
-	if p.resolveUpsertComments(glRepo) {
+	if p.resolveUpsertComments(storage.CIProviderGitLab, glRepo) {
 		return client.UpsertMRNote(ctx, glRepo, mrIID, body)
 	}
 	return client.CreateMRNote(ctx, glRepo, mrIID, body)

@@ -4298,7 +4298,7 @@ func TestCIPollerProcessPR_AgentFailureSetsErrorStatus(t *testing.T) {
 
 func TestResolveUpsertComments_DefaultFalse(t *testing.T) {
 	h := newCIPollerHarness(t, "https://github.com/acme/api.git")
-	if h.Poller.resolveUpsertComments("acme/api") {
+	if h.Poller.resolveUpsertComments(storage.CIProviderGitHub, "acme/api") {
 		require.Condition(t, func() bool {
 			return false
 		}, "expected false by default")
@@ -4308,7 +4308,7 @@ func TestResolveUpsertComments_DefaultFalse(t *testing.T) {
 func TestResolveUpsertComments_GlobalTrue(t *testing.T) {
 	h := newCIPollerHarness(t, "https://github.com/acme/api.git")
 	h.Cfg.CI.UpsertComments = true
-	if !h.Poller.resolveUpsertComments("acme/api") {
+	if !h.Poller.resolveUpsertComments(storage.CIProviderGitHub, "acme/api") {
 		require.Condition(t, func() bool {
 			return false
 		}, "expected true from global config")
@@ -4330,7 +4330,7 @@ func TestResolveUpsertComments_RepoOverridesGlobal(t *testing.T) {
 		}, err)
 	}
 
-	if h.Poller.resolveUpsertComments("acme/api") {
+	if h.Poller.resolveUpsertComments(storage.CIProviderGitHub, "acme/api") {
 		require.Condition(t, func() bool {
 			return false
 		}, "expected repo config (false) to override global (true)")
@@ -4352,7 +4352,7 @@ func TestResolveUpsertComments_RepoEnablesOverGlobal(t *testing.T) {
 		}, err)
 	}
 
-	if !h.Poller.resolveUpsertComments("acme/api") {
+	if !h.Poller.resolveUpsertComments(storage.CIProviderGitHub, "acme/api") {
 		require.Condition(t, func() bool {
 			return false
 		}, "expected repo config (true) to override global (false)")

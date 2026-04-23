@@ -285,6 +285,25 @@ func TestIsMergeRequestOpen(t *testing.T) {
 	assert.False(t, open)
 }
 
+func TestTranslateCommitState(t *testing.T) {
+	cases := map[string]string{
+		"error":     "failed",
+		"failure":   "failed",
+		"failed":    "failed",
+		"pending":   "running",
+		"running":   "running",
+		"success":   "success",
+		"canceled":  "canceled",
+		"cancelled": "canceled",
+		"skipped":   "skipped",
+		"bogus":     "failed",
+		"":          "failed",
+	}
+	for input, want := range cases {
+		assert.Equal(t, want, translateCommitState(input), "translateCommitState(%q)", input)
+	}
+}
+
 func TestSetCommitStatus_TranslatesState(t *testing.T) {
 	api := newMRAPIServer(t)
 	srv := httptest.NewServer(http.HandlerFunc(api.handler))
@@ -511,6 +530,35 @@ func TestListTrustedProjectMembers_FiltersByAccessLevel(t *testing.T) {
 	assert.Contains(t, trusted, "alice")
 	assert.Contains(t, trusted, "bob")
 	assert.NotContains(t, trusted, "eve")
+}
+
+func TestParseGlabAuthStatus(t *testing.T) {
+	// Matches the output of `glab auth status --show-token` in glab 1.93.
+	realOutput := []byte("gitlab.com\n" +
+		"  ✓ Logged in to gitlab.com as alice (/Users/alice/.config/glab-cli/config.yml)\n" +
+		"  ✓ Git operations for gitlab.com configured to use https protocol.\n" +
+		"  ✓ API calls for gitlab.com are made over https protocol\n" +
+		"  ✓ REST API Endpoint: https://gitlab.com/api/v4/\n" +
+		"  ✓ GraphQL Endpoint: https://gitlab.com/api/graphql/\n" +
+		"  ✓ Token: glpat-abcdef1234567890\n")
+	token, err := parseGlabAuthStatus(realOutput)
+	require.NoError(t, err)
+	assert.Equal(t, "glpat-abcdef1234567890", token)
+
+	// Only one Token: line — the scanner returns the first match.
+	// (glab's own output has only one, but guard against accidental
+	// ordering changes.)
+	token, err = parseGlabAuthStatus([]byte("Token: first\nToken: second\n"))
+	require.NoError(t, err)
+	assert.Equal(t, "first", token)
+
+	// No token line (e.g., user ran without --show-token).
+	_, err = parseGlabAuthStatus([]byte("gitlab.com\n  ✓ Logged in to gitlab.com as alice\n"))
+	require.Error(t, err)
+
+	// Empty output.
+	_, err = parseGlabAuthStatus(nil)
+	require.Error(t, err)
 }
 
 func TestParseGlabIncludeOutput(t *testing.T) {

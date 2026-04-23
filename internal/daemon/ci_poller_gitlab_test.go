@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/roborev-dev/roborev/internal/config"
@@ -118,6 +119,40 @@ func TestPollGitLabRepo_CancelsSupersededBatch(t *testing.T) {
 
 	require.NoError(t, h.Poller.pollGitLabRepo(context.Background(), "acme/api", h.Cfg))
 	assert.Contains(t, canceled, job.ID, "expected the superseded job to be canceled")
+}
+
+func TestProcessMR_RollbackOnEnqueueFailure(t *testing.T) {
+	h := newGitLabHarness(t)
+
+	// Force the agent resolver to fail so enqueue rolls back.
+	h.Poller.agentResolverFn = func(name string) (string, error) {
+		return "", fmt.Errorf("no agent available (test)")
+	}
+
+	var statusCalls []capturedStatus
+	h.Poller.setGitLabCommitStatusFn = func(repo, sha, state, desc string) error {
+		statusCalls = append(statusCalls, capturedStatus{repo, sha, state, desc})
+		return nil
+	}
+
+	mr := glMR{Number: 11, HeadRefOID: "sha-new", BaseRefName: "main", HeadRefName: "feature", AuthorLogin: "alice"}
+	err := h.Poller.processMR(context.Background(), "acme/api", mr, h.Cfg)
+	require.Error(t, err, "expected processMR to surface the enqueue failure")
+
+	// The batch row should have been cleaned up so the next poll can retry.
+	hasBatch, hasErr := h.DB.HasCIBatchForProvider(storage.CIProviderGitLab, "acme/api", mr.Number, mr.HeadRefOID)
+	require.NoError(t, hasErr)
+	assert.False(t, hasBatch, "rollback should delete the batch so the next poll retries cleanly")
+
+	// An "error" commit status should have been posted to surface the failure.
+	var sawError bool
+	for _, c := range statusCalls {
+		if c.State == "error" {
+			sawError = true
+			break
+		}
+	}
+	assert.True(t, sawError, "expected an error commit status after rollback, got %+v", statusCalls)
 }
 
 func TestFormatBatchRequestRef(t *testing.T) {

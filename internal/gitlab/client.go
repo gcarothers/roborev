@@ -301,8 +301,19 @@ var glabAuthTokenFn = func(ctx context.Context, hostname string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	// `glab auth status --show-token` prints a human-readable report; the
-	// token line looks like "  ✓ Token: glpat-xxxxxxxx". Scan for it.
+	return parseGlabAuthStatus(out)
+}
+
+// parseGlabAuthStatus scans the human-readable output of
+// `glab auth status --show-token` for the token line. Typical output:
+//
+//	gitlab.com
+//	  ✓ Logged in to gitlab.com as alice
+//	  ✓ Git operations for gitlab.com configured to use https
+//	  ✓ Token: glpat-xxxxxxxx
+//
+// Returns an error when no "Token:" line is present.
+func parseGlabAuthStatus(out []byte) (string, error) {
 	for line := range strings.SplitSeq(string(out), "\n") {
 		line = strings.TrimSpace(line)
 		if _, after, ok := strings.Cut(line, "Token:"); ok {

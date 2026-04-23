@@ -429,97 +429,9 @@ func (p *CIPoller) processPR(ctx context.Context, ghRepo string, pr ghPR, cfg *c
 		log.Printf("CI poller: warning: failed to load PR discussion for %s#%d: %v", ghRepo, pr.Number, err)
 	}
 
-	// Resolve review matrix and reasoning from config.
-	// Per-repo CI overrides take priority over global CI config.
-	matrix := cfg.CI.ResolvedReviewMatrix()
-	reasoning := "thorough"
-
-	loadRepoConfig := p.loadRepoConfigFn
-	if loadRepoConfig == nil {
-		loadRepoConfig = loadCIRepoConfig
-	}
-	repoCfg, repoCfgErr := loadRepoConfig(repo.RootPath)
-	if repoCfgErr != nil {
-		if !config.IsConfigParseError(repoCfgErr) {
-			return fmt.Errorf("load repo config: %w", repoCfgErr)
-		}
-		// CI review intentionally falls back to global/default settings so a
-		// broken repo override does not disable PR review entirely.
-		log.Printf("CI poller: warning: failed to load repo config for %s: %v", ghRepo, repoCfgErr)
-	}
-	if repoCfg != nil {
-		if repoMatrix := repoCfg.CI.ResolvedReviewMatrix(); repoMatrix != nil {
-			// Repo [ci.reviews] is authoritative — even an empty
-			// matrix means "disable reviews for this repo".
-			matrix = repoMatrix
-		} else if len(repoCfg.CI.Agents) > 0 || len(repoCfg.CI.ReviewTypes) > 0 {
-			// Fall back to flat overrides for agents/review_types
-			reviewTypes := cfg.CI.ResolvedReviewTypes()
-			agents := cfg.CI.ResolvedAgents()
-			if len(repoCfg.CI.ReviewTypes) > 0 {
-				reviewTypes = repoCfg.CI.ReviewTypes
-			}
-			if len(repoCfg.CI.Agents) > 0 {
-				agents = repoCfg.CI.Agents
-			}
-			matrix = make(
-				[]config.AgentReviewType,
-				0, len(reviewTypes)*len(agents),
-			)
-			for _, rt := range reviewTypes {
-				for _, ag := range agents {
-					matrix = append(matrix, config.AgentReviewType{
-						Agent:      ag,
-						ReviewType: rt,
-					})
-				}
-			}
-		}
-		if strings.TrimSpace(repoCfg.CI.Reasoning) != "" {
-			if r, err := config.NormalizeReasoning(repoCfg.CI.Reasoning); err == nil && r != "" {
-				reasoning = r
-			} else if err != nil {
-				log.Printf("CI poller: invalid reasoning %q in repo config for %s, using default", repoCfg.CI.Reasoning, ghRepo)
-			}
-		}
-	}
-
-	// Canonicalize review types (e.g. "review" → "default")
-	// and deduplicate entries that collapse to the same pair.
-	{
-		seen := make(map[string]bool, len(matrix))
-		canonical := matrix[:0]
-		for _, m := range matrix {
-			rt := m.ReviewType
-			if rt != "" && config.IsDefaultReviewType(rt) {
-				rt = config.ReviewTypeDefault
-			}
-			key := m.Agent + "|" + rt
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			canonical = append(
-				canonical,
-				config.AgentReviewType{
-					Agent:      m.Agent,
-					ReviewType: rt,
-				},
-			)
-		}
-		matrix = canonical
-	}
-
-	// Validate review types in the matrix
-	rtSet := make(map[string]bool, len(matrix))
-	for _, m := range matrix {
-		rtSet[m.ReviewType] = true
-	}
-	rtList := make([]string, 0, len(rtSet))
-	for rt := range rtSet {
-		rtList = append(rtList, rt)
-	}
-	if _, err = config.ValidateReviewTypes(rtList); err != nil {
+	// Resolve review matrix and reasoning from config (shared with processMR).
+	matrix, reasoning, err := p.resolveReviewPlan(repo.RootPath, ghRepo, cfg)
+	if err != nil {
 		return err
 	}
 
@@ -1681,18 +1593,30 @@ func (p *CIPoller) unclaimBatch(batchID int64) {
 	}
 }
 
-// resolveRepoForBatch looks up the local repo associated with a batch's GitHub repo.
-// Returns nil if the repo can't be found (synthesis proceeds without per-repo overrides).
+// resolveRepoForBatch looks up the local repo associated with a batch.
+// Dispatches to the GitLab- or GitHub-specific lookup based on
+// batch.Provider. Returns nil if the repo can't be found (synthesis
+// proceeds without per-repo overrides).
 func (p *CIPoller) resolveRepoForBatch(batch *storage.CIPRBatch) *storage.Repo {
 	if p.db == nil || batch.GithubRepo == "" {
 		return nil
 	}
-	repo, err := p.findLocalRepo(batch.GithubRepo)
+	repo, err := p.findLocalRepoForProvider(batch.Provider, batch.GithubRepo)
 	if err != nil {
 		log.Printf("CI poller: could not resolve local repo for %s: %v (per-repo overrides will not apply)", batch.GithubRepo, err)
 		return nil
 	}
 	return repo
+}
+
+// findLocalRepoForProvider dispatches local-repo lookup to the
+// provider-specific search (GitLab uses different host identity
+// patterns than GitHub).
+func (p *CIPoller) findLocalRepoForProvider(provider, repo string) (*storage.Repo, error) {
+	if provider == storage.CIProviderGitLab {
+		return p.findLocalGitLabRepo(repo)
+	}
+	return p.findLocalRepo(repo)
 }
 
 // loadCIRepoConfig loads .roborev.toml from the repo's default branch
@@ -2293,18 +2217,20 @@ func (p *CIPoller) postPRComment(ghRepo string, prNumber int, body string) error
 	if err != nil {
 		return err
 	}
-	if p.resolveUpsertComments(ghRepo) {
+	if p.resolveUpsertComments(storage.CIProviderGitHub, ghRepo) {
 		return client.UpsertPRComment(ctx, ghRepo, prNumber, body)
 	}
 	return client.CreatePRComment(ctx, ghRepo, prNumber, body)
 }
 
-// resolveUpsertComments determines whether to upsert PR comments
+// resolveUpsertComments determines whether to upsert PR/MR comments
 // for the given repo. Per-repo config takes priority over global.
-func (p *CIPoller) resolveUpsertComments(ghRepo string) bool {
-	repo, err := p.findLocalRepo(ghRepo)
-	if err == nil && repo != nil {
-		repoCfg, err := loadCIRepoConfig(repo.RootPath)
+// Accepts a provider so the local-repo lookup uses the correct host
+// identity patterns (GitHub vs GitLab).
+func (p *CIPoller) resolveUpsertComments(provider, repo string) bool {
+	local, err := p.findLocalRepoForProvider(provider, repo)
+	if err == nil && local != nil {
+		repoCfg, err := loadCIRepoConfig(local.RootPath)
 		if err == nil && repoCfg != nil &&
 			repoCfg.CI.UpsertComments != nil {
 			return *repoCfg.CI.UpsertComments

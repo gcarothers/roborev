@@ -3,6 +3,7 @@ package gitlab
 import (
 	"context"
 	"fmt"
+	"log"
 	"slices"
 	"strings"
 )
@@ -101,9 +102,22 @@ func (c *Client) SetCommitStatus(ctx context.Context, glRepo, sha, state, descri
 	return nil
 }
 
+// translateCommitState maps the GitHub-style commit status vocabulary
+// used by the CI poller ("pending", "success", "failure", "error")
+// onto GitLab's allowed values ("pending", "running", "success",
+// "failed", "canceled", "skipped"). Unknown inputs are coerced to
+// "failed" so GitLab never rejects the POST with a 400 — dropping a
+// pipeline status is worse than over-reporting failure.
 func translateCommitState(s string) string {
+	// Map the GitHub-style vocabulary used by the poller
+	// ("pending", "success", "failure", "error") onto GitLab's
+	// allowed values ("pending", "running", "success", "failed",
+	// "canceled", "skipped"). Unknown inputs are coerced to
+	// "failed" so GitLab never rejects the POST with a 400 —
+	// dropping a pipeline status is worse than over-reporting
+	// failure.
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "error", "failure":
+	case "error", "failure", "failed":
 		return "failed"
 	case "pending", "running":
 		return "running"
@@ -111,8 +125,11 @@ func translateCommitState(s string) string {
 		return "success"
 	case "canceled", "cancelled":
 		return "canceled"
+	case "skipped":
+		return "skipped"
 	default:
-		return s
+		log.Printf("gitlab: unknown commit status state %q, coercing to 'failed'", s)
+		return "failed"
 	}
 }
 

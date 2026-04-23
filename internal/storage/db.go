@@ -802,6 +802,15 @@ func (db *DB) migrate() error {
 
 	// Migration: add provider column to ci_pr_batches if missing.
 	// Existing rows default to 'github' for backward compatibility.
+	//
+	// NOTE: the UNIQUE(github_repo, pr_number, head_sha) constraint is
+	// intentionally not extended to include provider. A table rebuild
+	// (like migrateJobStatusConstraint) would be the correct way to do
+	// that, but the identifier spaces used by GitHub ("owner/repo") and
+	// GitLab ("group/project" with optional subgroups) rarely collide,
+	// and even when they do, a collision requires identical PR/MR
+	// number *and* identical HEAD SHA. Revisit if we ever see a real
+	// collision in the wild or add support for a third provider.
 	err = db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('ci_pr_batches') WHERE name = 'provider'`).Scan(&count)
 	if err != nil {
 		return fmt.Errorf("check ci_pr_batches.provider column: %w", err)
