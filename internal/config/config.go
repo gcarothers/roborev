@@ -374,6 +374,39 @@ type CIConfig struct {
 
 	// GitHub App authentication (optional — comments appear as bot instead of personal account)
 	GitHubAppConfig
+
+	// GitLabRepos is the list of GitLab projects to poll in
+	// "group/project" (or "group/subgroup/project") format. Supports
+	// glob patterns on the final path segment (e.g., "mygroup/api-*").
+	// When non-empty, the CI poller also polls GitLab merge requests
+	// alongside GitHub pull requests.
+	GitLabRepos []string `toml:"gitlab_repos"`
+
+	// GitLabExcludeRepos is a list of glob patterns to exclude from the
+	// resolved GitLab project list. Matches the GitLabRepos behavior of
+	// GitHub's ExcludeRepos.
+	GitLabExcludeRepos []string `toml:"gitlab_exclude_repos"`
+
+	// GitLabHost overrides the GitLab hostname (default: "gitlab.com").
+	// Set to a self-hosted instance like "gitlab.example.com" to target
+	// a non-default GitLab deployment. The glab CLI uses this to route
+	// API calls and authenticate against the correct instance.
+	GitLabHost string `toml:"gitlab_host"`
+
+	// GitLabToken overrides the GitLab API token. When empty, roborev
+	// falls back to GITLAB_TOKEN/GITLAB_PRIVATE_TOKEN env vars, and then
+	// to `glab auth status --show-token`.
+	GitLabToken string `toml:"gitlab_token"`
+}
+
+// GitLabEnabled reports whether at least one GitLab project is configured.
+func (c *CIConfig) GitLabEnabled() bool {
+	for _, r := range c.GitLabRepos {
+		if strings.TrimSpace(r) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // ResolvedReviewTypes returns the list of review types to use.

@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS ci_pr_batches (
   claimed_at TIMESTAMP,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  provider TEXT NOT NULL DEFAULT 'github',
   UNIQUE(github_repo, pr_number, head_sha)
 );
 
@@ -796,6 +797,18 @@ func (db *DB) migrate() error {
 		_, err = db.Exec(`ALTER TABLE review_jobs ADD COLUMN min_severity TEXT NOT NULL DEFAULT ''`)
 		if err != nil {
 			return fmt.Errorf("add min_severity column: %w", err)
+		}
+	}
+
+	// Migration: add provider column to ci_pr_batches if missing.
+	// Existing rows default to 'github' for backward compatibility.
+	err = db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('ci_pr_batches') WHERE name = 'provider'`).Scan(&count)
+	if err != nil {
+		return fmt.Errorf("check ci_pr_batches.provider column: %w", err)
+	}
+	if count == 0 {
+		if _, err := db.Exec(`ALTER TABLE ci_pr_batches ADD COLUMN provider TEXT NOT NULL DEFAULT 'github'`); err != nil {
+			return fmt.Errorf("add provider column: %w", err)
 		}
 	}
 

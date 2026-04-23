@@ -53,12 +53,23 @@ func (db *DB) GetCIReviewByJobID(jobID int64) (*CIPRReview, error) {
 	return &r, nil
 }
 
-// CIPRBatch tracks a batch of CI review jobs for a single PR at a specific HEAD SHA.
+// CIProvider identifies the hosting platform a batch belongs to.
+// Distinguishes GitHub PR batches from GitLab MR batches. Legacy rows
+// without a provider default to CIProviderGitHub.
+const (
+	CIProviderGitHub = "github"
+	CIProviderGitLab = "gitlab"
+)
+
+// CIPRBatch tracks a batch of CI review jobs for a single PR/MR at a specific HEAD SHA.
 // A batch contains multiple jobs (review_types x agents matrix).
+// Despite the "PR" in the name, this type is shared by GitLab merge
+// requests (distinguished by Provider == CIProviderGitLab).
 type CIPRBatch struct {
 	ID            int64  `json:"id"`
-	GithubRepo    string `json:"github_repo"`
-	PRNumber      int    `json:"pr_number"`
+	Provider      string `json:"provider"`    // "github" or "gitlab"
+	GithubRepo    string `json:"github_repo"` // "owner/repo" for github, "group/project" for gitlab
+	PRNumber      int    `json:"pr_number"`   // PR number for github, MR IID for gitlab
 	HeadSHA       string `json:"head_sha"`
 	TotalJobs     int    `json:"total_jobs"`
 	CompletedJobs int    `json:"completed_jobs"`
@@ -76,17 +87,27 @@ type BatchReviewResult struct {
 	Error      string `json:"error"`
 }
 
-// HasCIBatch checks if a batch already exists for this PR at this HEAD SHA.
-// Only returns true if the batch has at least one linked job — an empty batch
-// (from a crash between CreateCIBatch and RecordBatchJob) is treated as absent
-// so the recovery path in processPR can clean it up.
+// HasCIBatch checks if a GitHub batch already exists for this PR at this
+// HEAD SHA. Kept for backward compatibility; new callers should use
+// HasCIBatchForProvider.
 func (db *DB) HasCIBatch(githubRepo string, prNumber int, headSHA string) (bool, error) {
+	return db.HasCIBatchForProvider(CIProviderGitHub, githubRepo, prNumber, headSHA)
+}
+
+// HasCIBatchForProvider checks if a batch exists for the given provider,
+// repo, request number, and HEAD SHA. Only returns true if the batch
+// has at least one linked job — an empty batch (from a crash between
+// CreateCIBatch and RecordBatchJob) is treated as absent.
+func (db *DB) HasCIBatchForProvider(provider, repo string, number int, headSHA string) (bool, error) {
+	if provider == "" {
+		provider = CIProviderGitHub
+	}
 	var count int
 	err := db.QueryRow(`
 		SELECT COUNT(*) FROM ci_pr_batches b
-		WHERE b.github_repo = ? AND b.pr_number = ? AND b.head_sha = ?
+		WHERE b.provider = ? AND b.github_repo = ? AND b.pr_number = ? AND b.head_sha = ?
 		AND EXISTS (SELECT 1 FROM ci_pr_batch_jobs bj WHERE bj.batch_id = b.id)`,
-		githubRepo, prNumber, headSHA).Scan(&count)
+		provider, repo, number, headSHA).Scan(&count)
 	if err != nil {
 		return false, err
 	}
@@ -94,33 +115,56 @@ func (db *DB) HasCIBatch(githubRepo string, prNumber int, headSHA string) (bool,
 }
 
 // LatestBatchTimeForPR returns the created_at timestamp of the most
-// recent batch for the given PR, regardless of HEAD SHA.
-// Returns zero time if no batch exists.
+// recent GitHub batch for the given PR, regardless of HEAD SHA.
+// Kept for backward compatibility; new callers should use
+// LatestBatchTimeForPRForProvider.
 func (db *DB) LatestBatchTimeForPR(
 	githubRepo string, prNumber int,
 ) (time.Time, error) {
+	return db.LatestBatchTimeForPRForProvider(CIProviderGitHub, githubRepo, prNumber)
+}
+
+// LatestBatchTimeForPRForProvider returns the created_at of the most
+// recent batch for the given provider+repo+request, regardless of SHA.
+// Returns zero time if no batch exists.
+func (db *DB) LatestBatchTimeForPRForProvider(
+	provider, repo string, number int,
+) (time.Time, error) {
+	if provider == "" {
+		provider = CIProviderGitHub
+	}
 	var ts sql.NullString
 	err := db.QueryRow(`
 		SELECT MAX(b.created_at) FROM ci_pr_batches b
-		WHERE b.github_repo = ? AND b.pr_number = ?
+		WHERE b.provider = ? AND b.github_repo = ? AND b.pr_number = ?
 		AND EXISTS (
 			SELECT 1 FROM ci_pr_batch_jobs bj
 			WHERE bj.batch_id = b.id
 		)`,
-		githubRepo, prNumber).Scan(&ts)
+		provider, repo, number).Scan(&ts)
 	if err != nil || !ts.Valid {
 		return time.Time{}, err
 	}
 	return time.Parse("2006-01-02 15:04:05", ts.String)
 }
 
-// CreateCIBatch creates a new batch record for a PR. Uses INSERT OR IGNORE to
-// handle races. Returns (batch, true) if this caller created the batch, or
-// (batch, false) if the batch already existed (another poller won the race).
-// Only the creator (created==true) should proceed to enqueue jobs.
+// CreateCIBatch creates a new GitHub batch record. Retained for backward
+// compatibility with existing GitHub call sites; defaults provider to
+// CIProviderGitHub. New callers should use CreateCIBatchForProvider.
 func (db *DB) CreateCIBatch(githubRepo string, prNumber int, headSHA string, totalJobs int) (*CIPRBatch, bool, error) {
-	result, err := db.Exec(`INSERT OR IGNORE INTO ci_pr_batches (github_repo, pr_number, head_sha, total_jobs, updated_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-		githubRepo, prNumber, headSHA, totalJobs)
+	return db.CreateCIBatchForProvider(CIProviderGitHub, githubRepo, prNumber, headSHA, totalJobs)
+}
+
+// CreateCIBatchForProvider creates a new batch record for a PR/MR on the
+// given provider. Uses INSERT OR IGNORE to handle races. Returns
+// (batch, true) if this caller created the batch, (batch, false) if the
+// batch already existed. Only the creator should proceed to enqueue jobs.
+func (db *DB) CreateCIBatchForProvider(provider, repo string, number int, headSHA string, totalJobs int) (*CIPRBatch, bool, error) {
+	if provider == "" {
+		provider = CIProviderGitHub
+	}
+	result, err := db.Exec(`INSERT OR IGNORE INTO ci_pr_batches (provider, github_repo, pr_number, head_sha, total_jobs, updated_at) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
+		provider, repo, number, headSHA, totalJobs)
 	if err != nil {
 		return nil, false, err
 	}
@@ -130,8 +174,8 @@ func (db *DB) CreateCIBatch(githubRepo string, prNumber int, headSHA string, tot
 
 	var batch CIPRBatch
 	var synthesized int
-	err = db.QueryRow(`SELECT id, github_repo, pr_number, head_sha, total_jobs, completed_jobs, failed_jobs, synthesized FROM ci_pr_batches WHERE github_repo = ? AND pr_number = ? AND head_sha = ?`,
-		githubRepo, prNumber, headSHA).Scan(&batch.ID, &batch.GithubRepo, &batch.PRNumber, &batch.HeadSHA, &batch.TotalJobs, &batch.CompletedJobs, &batch.FailedJobs, &synthesized)
+	err = db.QueryRow(`SELECT id, github_repo, pr_number, head_sha, total_jobs, completed_jobs, failed_jobs, synthesized, provider FROM ci_pr_batches WHERE provider = ? AND github_repo = ? AND pr_number = ? AND head_sha = ?`,
+		provider, repo, number, headSHA).Scan(&batch.ID, &batch.GithubRepo, &batch.PRNumber, &batch.HeadSHA, &batch.TotalJobs, &batch.CompletedJobs, &batch.FailedJobs, &synthesized, &batch.Provider)
 	if err != nil {
 		return nil, false, err
 	}
@@ -214,8 +258,8 @@ func (db *DB) IncrementBatchCompleted(batchID int64) (*CIPRBatch, error) {
 
 	var batch CIPRBatch
 	var synthesized int
-	err = tx.QueryRow(`SELECT id, github_repo, pr_number, head_sha, total_jobs, completed_jobs, failed_jobs, synthesized FROM ci_pr_batches WHERE id = ?`,
-		batchID).Scan(&batch.ID, &batch.GithubRepo, &batch.PRNumber, &batch.HeadSHA, &batch.TotalJobs, &batch.CompletedJobs, &batch.FailedJobs, &synthesized)
+	err = tx.QueryRow(`SELECT id, github_repo, pr_number, head_sha, total_jobs, completed_jobs, failed_jobs, synthesized, provider FROM ci_pr_batches WHERE id = ?`,
+		batchID).Scan(&batch.ID, &batch.GithubRepo, &batch.PRNumber, &batch.HeadSHA, &batch.TotalJobs, &batch.CompletedJobs, &batch.FailedJobs, &synthesized, &batch.Provider)
 	if err != nil {
 		return nil, err
 	}
@@ -251,8 +295,8 @@ func (db *DB) IncrementBatchFailed(batchID int64) (*CIPRBatch, error) {
 
 	var batch CIPRBatch
 	var synthesized int
-	err = tx.QueryRow(`SELECT id, github_repo, pr_number, head_sha, total_jobs, completed_jobs, failed_jobs, synthesized FROM ci_pr_batches WHERE id = ?`,
-		batchID).Scan(&batch.ID, &batch.GithubRepo, &batch.PRNumber, &batch.HeadSHA, &batch.TotalJobs, &batch.CompletedJobs, &batch.FailedJobs, &synthesized)
+	err = tx.QueryRow(`SELECT id, github_repo, pr_number, head_sha, total_jobs, completed_jobs, failed_jobs, synthesized, provider FROM ci_pr_batches WHERE id = ?`,
+		batchID).Scan(&batch.ID, &batch.GithubRepo, &batch.PRNumber, &batch.HeadSHA, &batch.TotalJobs, &batch.CompletedJobs, &batch.FailedJobs, &synthesized, &batch.Provider)
 	if err != nil {
 		return nil, err
 	}
@@ -294,10 +338,10 @@ func (db *DB) GetCIBatchByJobID(jobID int64) (*CIPRBatch, error) {
 	var batch CIPRBatch
 	var synthesized int
 	err := db.QueryRow(`
-		SELECT b.id, b.github_repo, b.pr_number, b.head_sha, b.total_jobs, b.completed_jobs, b.failed_jobs, b.synthesized
+		SELECT b.id, b.github_repo, b.pr_number, b.head_sha, b.total_jobs, b.completed_jobs, b.failed_jobs, b.synthesized, b.provider
 		FROM ci_pr_batches b
 		JOIN ci_pr_batch_jobs bj ON bj.batch_id = b.id
-		WHERE bj.job_id = ?`, jobID).Scan(&batch.ID, &batch.GithubRepo, &batch.PRNumber, &batch.HeadSHA, &batch.TotalJobs, &batch.CompletedJobs, &batch.FailedJobs, &synthesized)
+		WHERE bj.job_id = ?`, jobID).Scan(&batch.ID, &batch.GithubRepo, &batch.PRNumber, &batch.HeadSHA, &batch.TotalJobs, &batch.CompletedJobs, &batch.FailedJobs, &synthesized, &batch.Provider)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -347,15 +391,24 @@ func (db *DB) DeleteCIBatch(batchID int64) error {
 	return err
 }
 
-// CancelSupersededBatches cancels jobs and removes batches for a PR that have
-// been superseded by a new HEAD SHA. Only affects unsynthesized batches (where
-// the comment hasn't been posted yet). Returns the IDs of jobs that were canceled.
+// CancelSupersededBatches is a GitHub-scoped convenience wrapper around
+// CancelSupersededBatchesForProvider.
 func (db *DB) CancelSupersededBatches(githubRepo string, prNumber int, newHeadSHA string) ([]int64, error) {
-	// Find unsynthesized batches for this PR with a different head_sha
+	return db.CancelSupersededBatchesForProvider(CIProviderGitHub, githubRepo, prNumber, newHeadSHA)
+}
+
+// CancelSupersededBatchesForProvider cancels jobs and removes batches
+// for a PR/MR on the given provider that have been superseded by a new
+// HEAD SHA. Only affects unsynthesized batches. Returns the IDs of jobs
+// that were canceled.
+func (db *DB) CancelSupersededBatchesForProvider(provider, repo string, number int, newHeadSHA string) ([]int64, error) {
+	if provider == "" {
+		provider = CIProviderGitHub
+	}
 	rows, err := db.Query(`
 		SELECT id FROM ci_pr_batches
-		WHERE github_repo = ? AND pr_number = ? AND head_sha != ? AND synthesized = 0`,
-		githubRepo, prNumber, newHeadSHA)
+		WHERE provider = ? AND github_repo = ? AND pr_number = ? AND head_sha != ? AND synthesized = 0`,
+		provider, repo, number, newHeadSHA)
 	if err != nil {
 		return nil, err
 	}
@@ -423,7 +476,7 @@ func (db *DB) DeleteEmptyBatches() (int, error) {
 //   - Stale claims where the daemon crashed mid-post (claimed_at > 5 minutes ago)
 func (db *DB) GetStaleBatches() ([]CIPRBatch, error) {
 	rows, err := db.Query(`
-		SELECT b.id, b.github_repo, b.pr_number, b.head_sha, b.total_jobs, b.completed_jobs, b.failed_jobs, b.synthesized
+		SELECT b.id, b.github_repo, b.pr_number, b.head_sha, b.total_jobs, b.completed_jobs, b.failed_jobs, b.synthesized, b.provider
 		FROM ci_pr_batches b
 		WHERE (
 			b.synthesized = 0
@@ -447,7 +500,7 @@ func (db *DB) GetStaleBatches() ([]CIPRBatch, error) {
 	for rows.Next() {
 		var b CIPRBatch
 		var synthesized int
-		if err := rows.Scan(&b.ID, &b.GithubRepo, &b.PRNumber, &b.HeadSHA, &b.TotalJobs, &b.CompletedJobs, &b.FailedJobs, &synthesized); err != nil {
+		if err := rows.Scan(&b.ID, &b.GithubRepo, &b.PRNumber, &b.HeadSHA, &b.TotalJobs, &b.CompletedJobs, &b.FailedJobs, &synthesized, &b.Provider); err != nil {
 			return nil, err
 		}
 		b.Synthesized = synthesized != 0
@@ -456,20 +509,31 @@ func (db *DB) GetStaleBatches() ([]CIPRBatch, error) {
 	return batches, rows.Err()
 }
 
-// GetPendingBatchPRs returns the distinct (github_repo, pr_number)
-// pairs that have unsynthesized, unclaimed batches. This lets the
-// poller cross-reference pending batches against the open PR list
-// without additional GitHub API calls.
+// GetPendingBatchPRs returns distinct (repo, pr_number) pairs for GitHub
+// batches that are unsynthesized and unclaimed. Backward-compat wrapper.
 func (db *DB) GetPendingBatchPRs(
 	githubRepo string,
 ) ([]BatchPRRef, error) {
+	return db.GetPendingBatchPRsForProvider(CIProviderGitHub, githubRepo)
+}
+
+// GetPendingBatchPRsForProvider returns distinct (repo, request_number)
+// pairs for batches of the given provider that are unsynthesized and
+// unclaimed. Lets the poller cross-reference pending batches against
+// the open PR/MR list without extra API calls.
+func (db *DB) GetPendingBatchPRsForProvider(
+	provider, repo string,
+) ([]BatchPRRef, error) {
+	if provider == "" {
+		provider = CIProviderGitHub
+	}
 	rows, err := db.Query(`
 		SELECT DISTINCT github_repo, pr_number
 		FROM ci_pr_batches
-		WHERE github_repo = ?
+		WHERE provider = ? AND github_repo = ?
 		  AND synthesized = 0
 		  AND claimed_at IS NULL`,
-		githubRepo)
+		provider, repo)
 	if err != nil {
 		return nil, err
 	}
@@ -486,20 +550,30 @@ func (db *DB) GetPendingBatchPRs(
 	return refs, rows.Err()
 }
 
-// CancelClosedPRBatches cancels unclaimed pending batches (and their
-// linked jobs) for a specific PR. Used when the PR is closed or
-// merged. Skips batches that are currently claimed for synthesis to
-// avoid racing with the posting flow. Returns the IDs of jobs that
-// were canceled.
+// CancelClosedPRBatches is the GitHub-scoped backward-compat wrapper
+// around CancelClosedPRBatchesForProvider.
 func (db *DB) CancelClosedPRBatches(
 	githubRepo string, prNumber int,
 ) ([]int64, error) {
+	return db.CancelClosedPRBatchesForProvider(CIProviderGitHub, githubRepo, prNumber)
+}
+
+// CancelClosedPRBatchesForProvider cancels unclaimed pending batches
+// (and their linked jobs) for a PR/MR on the given provider. Used when
+// the request is closed or merged. Skips batches claimed for synthesis
+// to avoid racing with the posting flow. Returns canceled job IDs.
+func (db *DB) CancelClosedPRBatchesForProvider(
+	provider, repo string, number int,
+) ([]int64, error) {
+	if provider == "" {
+		provider = CIProviderGitHub
+	}
 	rows, err := db.Query(`
 		SELECT id FROM ci_pr_batches
-		WHERE github_repo = ? AND pr_number = ?
+		WHERE provider = ? AND github_repo = ? AND pr_number = ?
 		  AND synthesized = 0
 		  AND claimed_at IS NULL`,
-		githubRepo, prNumber)
+		provider, repo, number)
 	if err != nil {
 		return nil, err
 	}
@@ -638,7 +712,7 @@ func (db *DB) GetExpiredBatches(timeout time.Duration) ([]CIPRBatch, error) {
 	secs := max(int(timeout.Seconds()), 1)
 	rows, err := db.Query(`
 		SELECT b.id, b.github_repo, b.pr_number, b.head_sha,
-		       b.total_jobs, b.completed_jobs, b.failed_jobs, b.synthesized
+		       b.total_jobs, b.completed_jobs, b.failed_jobs, b.synthesized, b.provider
 		FROM ci_pr_batches b
 		WHERE b.synthesized = 0
 		AND b.created_at < datetime('now', '-' || ? || ' seconds')
@@ -665,7 +739,7 @@ func (db *DB) GetExpiredBatches(timeout time.Duration) ([]CIPRBatch, error) {
 		var synthesized int
 		if err := rows.Scan(&b.ID, &b.GithubRepo, &b.PRNumber,
 			&b.HeadSHA, &b.TotalJobs, &b.CompletedJobs,
-			&b.FailedJobs, &synthesized); err != nil {
+			&b.FailedJobs, &synthesized, &b.Provider); err != nil {
 			return nil, err
 		}
 		b.Synthesized = synthesized != 0
@@ -704,8 +778,8 @@ func (db *DB) ReconcileBatch(batchID int64) (*CIPRBatch, error) {
 
 	var batch CIPRBatch
 	var synthesized int
-	err = tx.QueryRow(`SELECT id, github_repo, pr_number, head_sha, total_jobs, completed_jobs, failed_jobs, synthesized FROM ci_pr_batches WHERE id = ?`,
-		batchID).Scan(&batch.ID, &batch.GithubRepo, &batch.PRNumber, &batch.HeadSHA, &batch.TotalJobs, &batch.CompletedJobs, &batch.FailedJobs, &synthesized)
+	err = tx.QueryRow(`SELECT id, github_repo, pr_number, head_sha, total_jobs, completed_jobs, failed_jobs, synthesized, provider FROM ci_pr_batches WHERE id = ?`,
+		batchID).Scan(&batch.ID, &batch.GithubRepo, &batch.PRNumber, &batch.HeadSHA, &batch.TotalJobs, &batch.CompletedJobs, &batch.FailedJobs, &synthesized, &batch.Provider)
 	if err != nil {
 		return nil, err
 	}

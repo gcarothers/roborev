@@ -21,6 +21,7 @@ import (
 	"github.com/roborev-dev/roborev/internal/config"
 	gitpkg "github.com/roborev-dev/roborev/internal/git"
 	ghpkg "github.com/roborev-dev/roborev/internal/github"
+	glpkg "github.com/roborev-dev/roborev/internal/gitlab"
 	"github.com/roborev-dev/roborev/internal/prompt"
 	reviewpkg "github.com/roborev-dev/roborev/internal/review"
 	"github.com/roborev-dev/roborev/internal/storage"
@@ -75,6 +76,17 @@ type CIPoller struct {
 	agentResolverFn     func(name string) (string, error)      // returns resolved agent name
 	jobCancelFn         func(jobID int64)                      // kills running worker process (optional)
 	isPROpenFn          func(ghRepo string, prNumber int) bool // checks if a PR is still open
+
+	// GitLab-side test seams. Mirror the GitHub-side seams above.
+	// Nil means use the real implementation. Exercised by tests to
+	// avoid spawning the glab CLI or hitting gitlab.com.
+	listOpenMRsFn           func(ctx context.Context, glRepo string) ([]glMR, error)
+	gitFetchMRHeadFn        func(ctx context.Context, repoPath string, mrIID int, env []string) error
+	postMRNoteFn            func(glRepo string, mrIID int, body string) error
+	setGitLabCommitStatusFn func(glRepo, sha, state, description string) error
+	isMROpenFn              func(glRepo string, mrIID int) bool
+	listMRDiscussionFn      func(ctx context.Context, glRepo string, mrIID int) ([]glpkg.MRDiscussionComment, error)
+	listTrustedGLMembersFn  func(ctx context.Context, glRepo string) (map[string]struct{}, error)
 
 	repoResolver *RepoResolver
 
@@ -155,6 +167,7 @@ func (p *CIPoller) Start() error {
 	if !cfg.CI.Enabled {
 		return fmt.Errorf("CI poller not enabled")
 	}
+	_ = cfg.CI.GitLabEnabled() // touch to ensure config loaded
 
 	interval, err := time.ParseDuration(cfg.CI.PollInterval)
 	if err != nil || interval < 30*time.Second {
@@ -256,6 +269,9 @@ func (p *CIPoller) poll(ctx context.Context) {
 			log.Printf("CI poller: error polling %s: %v", ghRepo, err)
 		}
 	}
+
+	// GitLab projects, polled in the same cycle.
+	p.pollGitLab(ctx, cfg)
 
 	// Reconcile stale batches where events may have been dropped.
 	// This catches batches where all jobs are terminal but the event-driven
@@ -1513,9 +1529,9 @@ func (p *CIPoller) postBatchResults(batch *storage.CIPRBatch) {
 
 	// Check if the target PR is still open. If closed/merged, finalize
 	// the batch (mark done) instead of posting and retrying forever.
-	if !p.callIsPROpen(context.Background(), batch.GithubRepo, batch.PRNumber) {
-		log.Printf("CI poller: PR %s#%d is closed/merged, abandoning batch %d",
-			batch.GithubRepo, batch.PRNumber, batch.ID)
+	if !p.callIsRequestOpenForBatch(context.Background(), batch) {
+		log.Printf("CI poller: request %s is closed/merged, abandoning batch %d",
+			formatBatchRequestRef(batch), batch.ID)
 		if err := p.db.FinalizeBatch(batch.ID); err != nil {
 			log.Printf("CI poller: error finalizing batch %d: %v", batch.ID, err)
 		}
@@ -1565,10 +1581,10 @@ func (p *CIPoller) postBatchResults(batch *storage.CIPRBatch) {
 		}
 	}
 
-	if err := p.callPostPRComment(batch.GithubRepo, batch.PRNumber, comment); err != nil {
-		log.Printf("CI poller: error posting batch comment for %s#%d: %v",
-			batch.GithubRepo, batch.PRNumber, err)
-		if err := p.callSetCommitStatus(batch.GithubRepo, batch.HeadSHA, "error", "Review failed to post"); err != nil {
+	if err := p.postCommentForBatch(batch, comment); err != nil {
+		log.Printf("CI poller: error posting batch comment for %s: %v",
+			formatBatchRequestRef(batch), err)
+		if err := p.setCommitStatusForBatch(batch, "error", "Review failed to post"); err != nil {
 			log.Printf("CI poller: failed to set error status for %s@%s: %v", batch.GithubRepo, batch.HeadSHA, err)
 		}
 		// Release claim so reconciler can retry
@@ -1609,7 +1625,7 @@ func (p *CIPoller) postBatchResults(batch *storage.CIPRBatch) {
 			skippedTotal,
 		)
 	}
-	if err := p.callSetCommitStatus(batch.GithubRepo, batch.HeadSHA, statusState, statusDesc); err != nil {
+	if err := p.setCommitStatusForBatch(batch, statusState, statusDesc); err != nil {
 		log.Printf("CI poller: failed to set %s status for %s@%s: %v", statusState, batch.GithubRepo, batch.HeadSHA, err)
 	}
 
@@ -1619,8 +1635,43 @@ func (p *CIPoller) postBatchResults(batch *storage.CIPRBatch) {
 		log.Printf("CI poller: warning: failed to finalize batch %d: %v", batch.ID, err)
 	}
 
-	log.Printf("CI poller: posted batch comment on %s#%d (batch %d, %d reviews)",
-		batch.GithubRepo, batch.PRNumber, batch.ID, len(reviews))
+	log.Printf("CI poller: posted batch comment on %s (batch %d, %d reviews)",
+		formatBatchRequestRef(batch), batch.ID, len(reviews))
+}
+
+// formatBatchRequestRef renders a human-readable reference like
+// "owner/repo#42" for GitHub or "group/project!42" for GitLab.
+func formatBatchRequestRef(batch *storage.CIPRBatch) string {
+	sep := "#"
+	if batch.Provider == storage.CIProviderGitLab {
+		sep = "!"
+	}
+	return fmt.Sprintf("%s%s%d", batch.GithubRepo, sep, batch.PRNumber)
+}
+
+// callIsRequestOpenForBatch checks whether the PR or MR backing the
+// batch is still open, dispatching by provider.
+func (p *CIPoller) callIsRequestOpenForBatch(ctx context.Context, batch *storage.CIPRBatch) bool {
+	if batch.Provider == storage.CIProviderGitLab {
+		return p.callIsMROpen(ctx, batch.GithubRepo, batch.PRNumber)
+	}
+	return p.callIsPROpen(ctx, batch.GithubRepo, batch.PRNumber)
+}
+
+// postCommentForBatch dispatches comment posting to the correct provider.
+func (p *CIPoller) postCommentForBatch(batch *storage.CIPRBatch, body string) error {
+	if batch.Provider == storage.CIProviderGitLab {
+		return p.callPostMRNote(batch.GithubRepo, batch.PRNumber, body)
+	}
+	return p.callPostPRComment(batch.GithubRepo, batch.PRNumber, body)
+}
+
+// setCommitStatusForBatch dispatches commit status to the correct provider.
+func (p *CIPoller) setCommitStatusForBatch(batch *storage.CIPRBatch, state, description string) error {
+	if batch.Provider == storage.CIProviderGitLab {
+		return p.callSetGitLabCommitStatus(batch.GithubRepo, batch.HeadSHA, state, description)
+	}
+	return p.callSetCommitStatus(batch.GithubRepo, batch.HeadSHA, state, description)
 }
 
 // unclaimBatch resets the synthesized flag so the batch can be retried.
@@ -2150,6 +2201,85 @@ func formatPRComment(review *storage.Review, verdict string) string {
 	}
 
 	return b.String()
+}
+
+// resolveReviewPlan builds the (matrix, reasoning) pair used by both
+// the GitHub (processPR) and GitLab (processMR) enqueue paths. It
+// applies per-repo overrides, canonicalizes review-type names, and
+// validates the resulting set. The repoIdentifier (e.g., "owner/repo"
+// or "group/project") is used only for logging.
+func (p *CIPoller) resolveReviewPlan(repoPath, repoIdentifier string, cfg *config.Config) ([]config.AgentReviewType, string, error) {
+	matrix := cfg.CI.ResolvedReviewMatrix()
+	reasoning := "thorough"
+
+	loadRepoConfig := p.loadRepoConfigFn
+	if loadRepoConfig == nil {
+		loadRepoConfig = loadCIRepoConfig
+	}
+	repoCfg, repoCfgErr := loadRepoConfig(repoPath)
+	if repoCfgErr != nil {
+		if !config.IsConfigParseError(repoCfgErr) {
+			return nil, "", fmt.Errorf("load repo config: %w", repoCfgErr)
+		}
+		log.Printf("CI poller: warning: failed to load repo config for %s: %v", repoIdentifier, repoCfgErr)
+	}
+	if repoCfg != nil {
+		if repoMatrix := repoCfg.CI.ResolvedReviewMatrix(); repoMatrix != nil {
+			matrix = repoMatrix
+		} else if len(repoCfg.CI.Agents) > 0 || len(repoCfg.CI.ReviewTypes) > 0 {
+			reviewTypes := cfg.CI.ResolvedReviewTypes()
+			agents := cfg.CI.ResolvedAgents()
+			if len(repoCfg.CI.ReviewTypes) > 0 {
+				reviewTypes = repoCfg.CI.ReviewTypes
+			}
+			if len(repoCfg.CI.Agents) > 0 {
+				agents = repoCfg.CI.Agents
+			}
+			matrix = make([]config.AgentReviewType, 0, len(reviewTypes)*len(agents))
+			for _, rt := range reviewTypes {
+				for _, ag := range agents {
+					matrix = append(matrix, config.AgentReviewType{Agent: ag, ReviewType: rt})
+				}
+			}
+		}
+		if strings.TrimSpace(repoCfg.CI.Reasoning) != "" {
+			if r, err := config.NormalizeReasoning(repoCfg.CI.Reasoning); err == nil && r != "" {
+				reasoning = r
+			} else if err != nil {
+				log.Printf("CI poller: invalid reasoning %q in repo config for %s, using default", repoCfg.CI.Reasoning, repoIdentifier)
+			}
+		}
+	}
+
+	// Canonicalize review types and deduplicate pairs.
+	seen := make(map[string]bool, len(matrix))
+	canonical := matrix[:0]
+	for _, m := range matrix {
+		rt := m.ReviewType
+		if rt != "" && config.IsDefaultReviewType(rt) {
+			rt = config.ReviewTypeDefault
+		}
+		key := m.Agent + "|" + rt
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		canonical = append(canonical, config.AgentReviewType{Agent: m.Agent, ReviewType: rt})
+	}
+	matrix = canonical
+
+	rtSet := make(map[string]bool, len(matrix))
+	for _, m := range matrix {
+		rtSet[m.ReviewType] = true
+	}
+	rtList := make([]string, 0, len(rtSet))
+	for rt := range rtSet {
+		rtList = append(rtList, rt)
+	}
+	if _, err := config.ValidateReviewTypes(rtList); err != nil {
+		return nil, "", err
+	}
+	return matrix, reasoning, nil
 }
 
 // postPRComment posts a roborev comment on a GitHub PR.
